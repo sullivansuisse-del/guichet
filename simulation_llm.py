@@ -1,16 +1,27 @@
-import json
-import ollama
+import logging
+import os
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
 from events import DecisionLLM
-from simulation import publier, executer, DEPOT
+from simulation import DEPOT, executer, publier
 
-MODELE = "llama3.2:3b"
-
+logger = logging.getLogger(__name__)
+MODELE = os.getenv("OLLAMA_MODEL", "llama3.2:3b")
 PROFILS = [
     "boulangère dont toute la trésorerie est à la Caisse et qui doit payer ses fournisseurs vendredi",
     "retraité fidèle à la Caisse depuis 40 ans, confiant mais facilement anxieux",
     "jeune entrepreneur connecté qui lit les réseaux sociaux et réagit vite",
     "commerçant prudent qui garde toujours une partie de ses économies chez lui",
 ]
+
+
+class ReponseAgent(BaseModel):
+    croyance_chute: float = Field(ge=0, le=1)
+    anticipation_autres: float = Field(ge=0, le=1)
+    justification: str = Field(min_length=1, max_length=500)
+    action: Literal["retirer", "garder"]
 
 
 class DeposantLLM:
@@ -27,42 +38,41 @@ class DeposantLLM:
         if self.depot <= 0:
             return 0
         if not self.rumeur and taux_panique == 0 and not self.memoire:
-            return 0  # rien à signaler : pas d'appel au modèle
-        obs = f"Jour {t}. "
+            return 0
+        observation = f"Jour {t}. "
         if self.rumeur:
-            obs += "Tu as entendu dire que la Caisse a prêté une grosse somme à un client en difficulté. "
-        obs += f"Hier, {round(taux_panique * 100)} % des déposants ont retiré leur argent."
-        self.memoire = (self.memoire + [obs])[-3:]
+            observation += "Tu as entendu dire que la Caisse a prêté une grosse somme à un client en difficulté. "
+        observation += f"Lors du tour précédent, {round(taux_panique * 100)} % des déposants ont effectué un retrait."
+        self.memoire = (self.memoire + [observation])[-3:]
         system = (
             f"Tu es un {self.profil}. Tu as ton épargne déposée à la Caisse. "
-            "Si la Caisse s'effondre, ceux qui n'ont pas retiré leur argent à temps le perdent ; "
-            "ceux qui retirent en premier sont payés en totalité. "
-            "Retirer te met à l'abri mais peut contribuer à la panique ; "
-            "garder te fait courir le risque de tout perdre si la Caisse tombe. "
-            "Décide de ce qui protège le mieux ton épargne. "
-            "Réponds uniquement en JSON, avec les clés dans cet ordre : "
-            '{"croyance_chute": nombre entre 0 et 1, '
-            '"anticipation_autres": nombre entre 0 et 1 (part des déposants prêts à retirer), '
-            '"justification": "une phrase", "action": "retirer" ou "garder"}')
+            "Si la Caisse s'effondre, les déposants qui n'ont pas retiré leur argent à temps risquent de le perdre ; "
+            "ceux qui retirent en premier sont payés dans la limite des réserves disponibles. "
+            "Retirer te protège mais peut contribuer à la panique ; garder te fait courir le risque de perdre ton épargne. "
+            "Décide de ce qui protège le mieux ton épargne. Réponds uniquement en JSON avec croyance_chute et "
+            "anticipation_autres (nombres entre 0 et 1), justification (une phrase) et action (retirer ou garder)."
+        )
         try:
-            rep = ollama.chat(
-                model=MODELE, format="json",
+            import ollama
+            response = ollama.chat(model=MODELE, format="json",
                 options={"temperature": 0.8, "num_predict": 150},
                 messages=[{"role": "system", "content": system},
                           {"role": "user", "content": "\n".join(self.memoire)}])
-            d = json.loads(rep["message"]["content"])
-            if d["action"] not in ("retirer", "garder"):
-                raise ValueError("action invalide")
-            publier("decisions", DecisionLLM(
-                temps_sim=t, run_id=self.run, config=self.config, agent=self.nom,
-                croyance_chute=float(d["croyance_chute"]),
-                anticipation_autres=float(d["anticipation_autres"]),
-                action=d["action"], justification=str(d["justification"])))
-            return self.depot if d["action"] == "retirer" else 0
+            decision = ReponseAgent.model_validate_json(response["message"]["content"])
         except Exception:
             self.incidents += 1
+            logger.exception("Erreur Ollama ou réponse invalide pour %s au tour %s", self.nom, t)
             return 0
+
+        # Une panne Kafka doit interrompre la simulation, pas modifier silencieusement
+        # le comportement économique de l'agent.
+        publier("decisions", DecisionLLM(temps_sim=t, run_id=self.run, config=self.config,
+            agent=self.nom, croyance_chute=decision.croyance_chute,
+            anticipation_autres=decision.anticipation_autres, action=decision.action,
+            justification=decision.justification))
+        return self.depot if decision.action == "retirer" else 0
 
 
 if __name__ == "__main__":
-    executer("llm_v2", lambda i, ag, rng: DeposantLLM(i, ag))
+    logging.basicConfig(level=logging.INFO)
+    executer("llm_v2", lambda i, agence, rng: DeposantLLM(i, agence))

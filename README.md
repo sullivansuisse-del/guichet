@@ -1,16 +1,18 @@
 # Guichet — simulation de panique bancaire
 
-Projet de simulation multi-agents d'une caisse bancaire. Il compare un comportement de déposants fondé sur des règles avec un comportement piloté par un modèle de langage local (Ollama). Les événements sont publiés dans Apache Kafka et peuvent être analysés ensuite.
+Projet pédagogique de simulation multi-agents d'une caisse bancaire. Il compare un comportement de déposants fondé sur des règles avec un comportement piloté par un modèle de langage local via Ollama. Les événements sont publiés dans Apache Kafka et peuvent être analysés ensuite.
 
-## Contenu
+> **Limite du modèle :** il s'agit d'une simulation simplifiée, pas d'un modèle bancaire réglementaire ni d'un outil de prévision financière. Les réserves disponibles représentent ici la capacité immédiate de paiement.
 
-- `caisse.py` : réserves, dépôts et retraits de la caisse.
-- `events.py` : modèles Pydantic des événements.
-- `simulation.py` : simulation de référence fondée sur des règles.
-- `simulation_llm.py` : simulation avec agents LLM via Ollama.
+## Architecture
+
+- `caisse.py` : réserves, dépôts et retraits, avec contrôles de cohérence.
+- `events.py` : schémas Pydantic des événements Kafka.
+- `simulation.py` : moteur commun et scénario de référence fondé sur des règles.
+- `simulation_llm.py` : scénario avec agents LLM via Ollama.
 - `analyse.py` : analyse des décisions LLM consommées depuis Kafka.
-- `test_kafka.py` : test manuel de publication/consommation Kafka.
-- `docker-compose.yml` : Kafka et Kafka UI.
+- `test_kafka.py` : test manuel de publication et consommation Kafka.
+- `docker-compose.yml` : Kafka en mode KRaft et Kafka UI.
 
 ## Prérequis
 
@@ -22,40 +24,68 @@ Projet de simulation multi-agents d'une caisse bancaire. Il compare un comportem
 
 ```bash
 python -m venv .venv
-# Windows PowerShell
-.venv\\Scripts\\Activate.ps1
-# macOS / Linux
-source .venv/bin/activate
-pip install -r requirements.txt
 ```
 
-Démarrer Kafka et Kafka UI :
+Windows PowerShell :
+
+```powershell
+.venv\Scripts\Activate.ps1
+```
+
+macOS / Linux :
+
+```bash
+source .venv/bin/activate
+```
+
+Installer les dépendances :
+
+```bash
+python -m pip install -r requirements.txt
+```
+
+## Démarrer Kafka
 
 ```bash
 docker compose up -d
+docker compose ps
 ```
 
-Kafka est exposé sur `localhost:9092` et Kafka UI sur [http://localhost:8080](http://localhost:8080).
+- Kafka : `localhost:9092`
+- Kafka UI : http://localhost:8080
+
+Les scripts utilisent `localhost:9092` par défaut. Pour changer l'adresse :
+
+```powershell
+$env:KAFKA_BOOTSTRAP_SERVERS = "localhost:9092"
+```
+
+```bash
+export KAFKA_BOOTSTRAP_SERVERS="localhost:9092"
+```
 
 ## Exécution
 
-Simulation avec règles :
+Scénario fondé sur des règles :
 
 ```bash
 python simulation.py
 ```
 
-Simulation avec agents LLM (installer/démarrer Ollama puis récupérer le modèle) :
+Scénario LLM (démarrer Ollama et télécharger le modèle) :
 
 ```bash
 ollama pull llama3.2:3b
 python simulation_llm.py
 ```
 
-Analyse des décisions LLM après une simulation :
+Changer de modèle via `OLLAMA_MODEL`.
+
+Analyser les décisions LLM après la simulation :
 
 ```bash
 python analyse.py
+python analyse.py --config llm_v2 --idle-timeout 15
 ```
 
 Test manuel Kafka :
@@ -64,13 +94,25 @@ Test manuel Kafka :
 python test_kafka.py
 ```
 
-## Configuration
+## Événements Kafka
 
-Les paramètres de simulation (nombre d'agents, dépôt initial, taux de réserve, durée, fréquence des rumeurs et nombre d'exécutions) sont définis en constantes dans `simulation.py`. Le modèle Ollama est défini par `MODELE` dans `simulation_llm.py`.
+- `retraits` : retraits effectivement versés.
+- `etat_caisse` : état des réserves à chaque tour.
+- `decisions` : décisions des agents LLM.
 
-## Notes
+Chaque événement comprend une version de schéma, le tour simulé, l'identifiant d'exécution, la configuration et un horodatage réel.
 
-- Les scripts Python se connectent à Kafka sur `localhost:9092`.
-- Les données sont publiées dans les topics `retraits`, `etat_caisse` et `decisions`.
-- Le projet est livré ici comme code source ; les dépendances et services doivent être installés/démarrés localement.
-- Le dossier `__pycache__` et les fichiers compilés Python ne sont pas versionnés.
+## Tests automatisés
+
+Les tests unitaires ne nécessitent ni Kafka ni Ollama :
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+## Limites connues
+
+- La simulation ne modélise ni prêts, ni actifs illiquides, ni intervention d'une banque centrale, ni assurance des dépôts.
+- Les rumeurs sont distribuées à un groupe d'agents au tour configuré ; leur propagation sociale n'est pas encore simulée.
+- Les agents LLM sont probabilistes et leurs sorties structurées sont validées avant publication.
+- Le scénario LLM dépend d'un serveur Ollama local et du modèle demandé.
